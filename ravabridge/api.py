@@ -6,7 +6,7 @@
     POST /discover          find panels and doors now; what is found lands in the options
     POST /ring?door=NAME    ring that door's panels with no media, to prove the wiring
     POST /hangup            end every call
-    POST /unlock?door=NAME  open that door through UniFi Access (needs `access` + the door's id)
+    POST /unlock?door=NAME  open that door: its own `open_url`, else UniFi Access (`access` + the door's id)
     POST /protectprobe?camera=NAME  pull a Protect camera's media only - proves it flows, rings nothing
     POST /protectsave       {cameras:[...]} from the page: call, triggers, ring, talkback, quality
 
@@ -58,7 +58,7 @@ async function load(){
   const d=await r.json();
   document.getElementById('addr').textContent=d.address+' · up '+Math.floor(d.uptime/60)+' min';
   document.getElementById('panels').innerHTML='<tr><th>Name</th><th>Host</th><th>Ext</th><th>Groups</th></tr>'+d.panels.map(p=>`<tr><td>${esc(p.name)}</td><td>${esc(p.host)}</td><td>${esc(p.ext)}</td><td>${esc((p.groups||[]).join(', '))}</td></tr>`).join('')||'<tr><td class="muted">none yet</td></tr>';
-  document.getElementById('doors').innerHTML='<tr><th>Name</th><th>User</th><th>Registered</th><th>Rings</th><th>Unlock</th></tr>'+d.doors.map(x=>{const r=d.registered[x.user];return `<tr><td>${esc(x.name)}</td><td>${esc(x.user)}</td><td>${r?'<span class=ok>yes, from '+esc(r.from)+' ('+r.expiresIn+' s)</span>':'<span class=bad>no</span>'}</td><td>${esc((x.ring||[]).join(', '))}</td><td>${x.doorId?'<button onclick="act(\\'unlock?door='+encodeURIComponent(x.name)+'\\')">Unlock</button>':'<span class=muted>no door id</span>'}</td></tr>`}).join('')||'<tr><td class="muted">none yet</td></tr>';
+  document.getElementById('doors').innerHTML='<tr><th>Name</th><th>User</th><th>Registered</th><th>Rings</th><th>Unlock</th></tr>'+d.doors.map(x=>{const r=d.registered[x.user];return `<tr><td>${esc(x.name)}</td><td>${esc(x.user)}</td><td>${r?'<span class=ok>yes, from '+esc(r.from)+' ('+r.expiresIn+' s)</span>':'<span class=bad>no</span>'}</td><td>${esc((x.ring||[]).join(', '))}</td><td>${(x.doorId||x.opens)?'<button title="'+esc(x.opens||'UniFi Access')+'" onclick="act(\\'unlock?door='+encodeURIComponent(x.name)+'\\')">Unlock</button>':'<span class=muted>no door id</span>'}</td></tr>`}).join('')||'<tr><td class="muted">none yet</td></tr>';
   document.getElementById('calls').innerHTML='<tr><th>Door</th><th>State</th><th>Answered by</th><th>Video in/out</th><th>Legs</th></tr>'+d.calls.slice(-5).reverse().map(c=>`<tr><td>${esc(c.door)}</td><td>${esc(c.state)}${c.why?' · '+esc(c.why):''}</td><td>${esc(c.answeredBy||'')}</td><td>${c.videoIn}/${c.videoOut}</td><td>${esc((c.legs||[]).map(l=>l.panel+': '+l.state).join(', '))}</td></tr>`).join('')||'<tr><td class="muted">none</td></tr>';
   document.getElementById('events').textContent=d.events.map(e=>new Date(e.t*1000).toLocaleTimeString()+'  '+e.text).join('\\n');
   const ae=d.discovery&&d.discovery.access;
@@ -341,6 +341,10 @@ def unlock(door_name=""):
     acc = CFG.get("access") or {}
     host, token = acc.get("host"), acc.get("token")
     door = next((d for d in BRIDGE.doors.values() if d.name.lower() == door_name.lower() or d.user == door_name), None)
+    if door is not None and door.open_url:
+        # Not an Access door: the station takes its own open message (dooropen.py).
+        out = BRIDGE.open_door(door, "asked through the API", wait=True)
+        return {"ok": bool(out.get("ok")), "response": out.get("detail")}
     door_id = (door.door_id if door else "") or acc.get("door_id")
     if not (host and token):
         return {"ok": False, "error": "set access.host and access.token in the options"}

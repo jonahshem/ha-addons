@@ -123,6 +123,40 @@ by putting a door's name in its From header.
 Device, copy its SIP host/user/password into `talk`. Talk phones and the app
 then ring the panels by dialing that device's extension. Audio only.
 
+## A door station that is not UniFi (MOBOTIX T24/T25, 2N, any SIP door)
+
+Nothing to register. Give the door its station's IP as `host` and the bridge
+takes a call from that address as that door's call, whatever name the station
+puts in its From header:
+
+```yaml
+doors:
+  - name: Main Door
+    user: main            # any short unique word; nothing logs in with it
+    password: unused
+    host: 192.168.1.20
+    open_url: tcp://192.168.1.20:42555/OpenDoor
+    ring: [all]
+```
+
+On the station, have the bell place a **SIP video call** to
+`sip:main@<this box's IP>` (MOBOTIX: Admin Menu > SIP Client Settings with
+video on and H.264, a Phone Profile of type SIP Video, and that profile added to
+the bell's action group). The panels only show H.264.
+
+`open_url` is how that door opens, for `POST /unlock?door=NAME`, the Unlock
+button on the bridge's page, and a digit pressed on a panel during the call
+(`open_dtmf`, `*` unless set):
+
+- `tcp://<ip>:<port>/<MESSAGE>` connects, sends the text, and closes. A
+  MOBOTIX station takes that on its IP Receive port when an event profile
+  matches the text and an action group switches the door relay.
+- `http://user:password@<ip>/path?query` is one GET with basic auth; `https`
+  too, without certificate checks.
+
+A door with `open_url` does not use UniFi Access. The status page shows where
+the message goes, never the user, password or query. New in 0.13.0.
+
 ## API
 
 Through Home Assistant ingress, or on the LAN with `Authorization: Bearer <api_token>`.
@@ -134,7 +168,7 @@ GET  /status            panels, doors, registrations, calls, last events, relay 
 POST /discover          find panels and doors now
 POST /ring?door=NAME    ring the door's panels with no media - proves the addressing
 POST /hangup            end every call
-POST /unlock?door=NAME  open that door through UniFi Access
+POST /unlock?door=NAME  open that door: its `open_url`, else UniFi Access
 GET  /protect           every Protect camera: type, call, triggers, what it offers, ffmpeg present
 POST /protectring?camera=NAME place that camera's call now, as if it had triggered (THIS RINGS THE PANELS)
 POST /protectprobe?camera=NAME&seconds=8   pull its media only: proves video and audio flow. Rings nothing
@@ -225,7 +259,7 @@ event the console sends, which is how to watch triggers arrive without calling.
 |---|---|
 | `autodetect`, `panel_user`, `panel_password`, `subnet` | find panels and doors; the panel console login; a subnet to scan other than the bridge's own |
 | `panels[]` | `name`, `host`, optional `ext` (blank = `CRESTRON`), `port`, `groups[]`, `hostname` |
-| `doors[]` | `name`, `user`, `password`, optional `host` (accept unregistered calls from it), `door_id` (Access door for `/unlock`), `ring[]` = panel or group names, or `all` |
+| `doors[]` | `name`, `user`, `password`, optional `host` (accept unregistered calls from it), `door_id` (Access door for `/unlock`), `open_url` + `open_dtmf` (a non-UniFi door: how to open it, and the panel digit that does), `ring[]` = panel or group names, or `all` |
 | `recipients` | dialed number → group/panel list; falls back to the door's `ring` |
 | `mcast`, `mcast_port`, `mcast_ttl` | the video group, default `227.1.1.2:40002` ttl 16. The panels' own paging group is `227.1.1.1:1234`; keep clear of it |
 | `ring_seconds` | how long the bridge lets a door ring before `480` |

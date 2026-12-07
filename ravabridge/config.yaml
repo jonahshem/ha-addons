@@ -1,5 +1,5 @@
 name: Rava Bridge
-version: "0.12.3"
+version: "0.13.0"
 slug: ravabridge
 description: A SIP door station or phone rings the Crestron Home touch panels, with the door's picture, without touching the panels' Rava setup
 arch: [aarch64, amd64]
@@ -29,6 +29,10 @@ options:
   panels: []
   # Who may ring the house. A UniFi Access intercom registers here with this user/password;
   # `ring` names panels or groups, or "all". `door_id` is the Access door /unlock opens.
+  # A door station that is not UniFi (MOBOTIX T24/T25 and the like): `host` is its IP, so its
+  # calls are accepted without registering, and `open_url` is how to open it -
+  # tcp://<ip>:<port>/<MESSAGE> (the station's IP Receive port) or an http(s) URL.
+  # `open_dtmf` is the one key that opens it from a panel in its call ("*" if blank).
   doors: []
   # Optional: what a dialed number rings. Otherwise the door's `ring`.
   recipients: []
@@ -141,6 +145,8 @@ schema:
       password: password
       host: str?
       door_id: str?
+      open_url: str?
+      open_dtmf: str?
       ring:
         - str
   recipients:

@@ -35,6 +35,7 @@ import threading
 import time
 from collections import deque
 
+import dooropen
 import rtp
 import sip
 
@@ -142,11 +143,19 @@ class Door:
         self.host = str(cfg.get("host") or "").strip()     # optional: also accept calls from this IP unregistered
         self.ring = [str(r).strip().lower() for r in (cfg.get("ring") or ["all"]) if str(r).strip()]
         self.door_id = str(cfg.get("door_id") or "").strip()      # UniFi Access door, for /unlock
+        # A door that is not an Access door (a MOBOTIX station): how to open it, and which
+        # one key pressed on the panel during its call does so. See dooropen.py.
+        self.open_url = str(cfg.get("open_url") or "").strip()
+        self.open_dtmf = (str(cfg.get("open_dtmf") or "").strip().upper()[:1] or "*") if self.open_url else ""
+        self.opened_at = 0.0
+        self.open_result = None
+        self.opening = False
         self.audio_only = False
 
     def public(self):
         return {"name": self.name, "user": self.user, "host": self.host or None, "ring": self.ring,
-                "doorId": self.door_id or None}
+                "doorId": self.door_id or None, "opens": dooropen.describe(self.open_url) or None,
+                "openDtmf": self.open_dtmf or None}
 
 
 # -- registrar ---------------------------------------------------------------
@@ -749,7 +758,7 @@ class Bridge:
         if m == "INFO":
             self._respond(msg, 200, addr)
             if leg:
-                self._relay_info(leg[0], msg)
+                self._relay_info(leg[0], msg, leg[1])
             return
         if m in ("UPDATE", "PRACK", "NOTIFY", "MESSAGE"):
             self._respond(msg, 200, addr, to_tag=(call.local_tag if call else None))
@@ -979,7 +988,7 @@ class Bridge:
     def _bye_door(self, call):
         self._request("BYE", call.remote_uri, self._door_dialog_headers(call, "BYE"), addr=call.addr)
 
-    def _relay_info(self, call, msg):
+    def _relay_info(self, call, msg, leg=None):
         """A panel's DTMF (SIP INFO) goes to the door as it came: a `*` is how a
         UniFi reader is told to unlock."""
         if call.state not in ("answering", "up"):
@@ -989,6 +998,50 @@ class Bridge:
         self.note(f"{call.door.name}: DTMF from {call.answered.panel.name if call.answered else 'panel'}: "
                   f"{msg.body.decode('utf-8', 'replace').strip()[:40]!r}")
         self._request("INFO", call.remote_uri, headers, body=msg.body, addr=call.addr)
+        door = call.door
+        if not door.open_url or leg is None or leg is not call.answered:
+            return          # only the panel that is in the call may open the door
+        digit = dooropen.dtmf_digits(msg.get("content-type"), msg.body)
+        if not digit or digit != door.open_dtmf:
+            return
+        seen = (msg.call_id, msg.get("cseq"))
+        if seen == getattr(call, "last_dtmf", None):
+            return          # the same INFO again: the panel missed our 200
+        call.last_dtmf = seen
+        self.open_door(door, f"{digit!r} pressed on {leg.panel.name}")
+
+    def open_door(self, door, why="asked", wait=False):
+        """Send the door its own open message (`open_url`). Off the SIP thread, and at
+        most once in three seconds: a relay pulsed twice is a door that opens twice.
+        A failed attempt does not hold the next one back. With `wait` the caller gets
+        {"ok", "detail"} - inside the three seconds, the result of the attempt that
+        is holding it back."""
+        with self.lock:
+            if door.opening or time.time() - door.opened_at < 3:
+                return dict(door.open_result or {"ok": False, "detail": "an open is already under way"}) if wait else None
+            door.opening = True
+            door.open_result = None
+
+        def go():
+            try:
+                ok, detail = dooropen.open_door(door.open_url)
+            except Exception as e:          # dooropen promises not to raise; a door must not stay "opening"
+                ok, detail = False, type(e).__name__
+            with self.lock:
+                door.opening = False
+                door.open_result = {"ok": ok, "detail": detail}
+                door.opened_at = time.time() if ok else 0.0     # the quiet time runs from the pulse itself
+            self.note(f"{door.name}: {'opened' if ok else 'OPEN FAILED'} ({why}): {detail}")
+            return {"ok": ok, "detail": detail}
+        if wait:
+            return go()
+        try:
+            threading.Thread(target=go, daemon=True).start()
+        except RuntimeError as e:
+            with self.lock:
+                door.opening = False
+            self.note(f"{door.name}: OPEN FAILED ({why}): {e!r}")
+        return None
 
     # -- responses in (to our INVITE / CANCEL / BYE / REGISTER) --
     def _on_response(self, msg, addr):

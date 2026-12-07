@@ -7,6 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
 COPY run.sh /run.sh
 COPY main.py /main.py
 COPY bridge.py /bridge.py
+COPY dooropen.py /dooropen.py
 COPY api.py /api.py
 COPY discover.py /discover.py
 COPY pages.py /pages.py
