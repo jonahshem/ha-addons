@@ -323,62 +323,113 @@ class Relay:
 class VideoOut:
     """The door's H.264 packets, re-sent to the panels' multicast group.
 
-    Two rewrites and one insertion, each because a panel needs it:
+    The panels get one steady stream whatever the door does, because a panel
+    that cannot decode shows a blue window and says nothing:
       - payload type becomes 103, the number the panel calls H.264;
-      - sequence numbers become ours, so that the insertion below does not
-        leave a gap the decoder reads as loss;
-      - SPS/PPS from the door's `sprop-parameter-sets` are sent in front of
-        the first keyframe if the door never sends them in-band. A decoder
-        that has no parameter sets shows nothing, silently, forever.
+      - the SSRC and the timestamp line are ours, and the sequence numbers
+        are the door's own moved onto one line (a lost or late packet still
+        shows as one). A Mobotix station starts a second stream when the call
+        is answered (new SSRC, timestamps back at zero); the panels must not
+        see that seam;
+      - SPS/PPS go in front of every keyframe. They are remembered from the
+        door's own packets, or from `sprop-parameter-sets` until it sends any.
+        The station sends them once per stream start - before the panels have
+        joined the group, and again at the instant of answer while the panel
+        is renegotiating - so a panel that misses them never shows a picture.
     """
+
+    RESTART_GAP = 9000                                  # 0.1 s at 90 kHz between two source streams
+    STRAGGLER_SECONDS = 2.0                             # how long the stream the door left stays shut out
 
     def __init__(self, sock, group, sprop):
         self.sock = sock
         self.group = group
-        self.seq = secrets.randbits(16)
-        self.sprop = []
+        self.next_seq = secrets.randbits(16)            # one past the highest sequence number sent
+        self.seq_offset = 0                             # the door's sequence number + this = ours
+        self.ssrc = secrets.randbits(32)
+        self.params = {}                                # 7: SPS, 8: PPS - the latest of each
         for b64 in (sprop or "").split(","):
             b64 = b64.strip()
             if b64:
                 try:
-                    self.sprop.append(base64.b64decode(b64 + "=" * (-len(b64) % 4)))
+                    unit = base64.b64decode(b64 + "=" * (-len(b64) % 4))
                 except Exception:
-                    pass
-        self.saw_sps_inband = False
-        self.sent_sprop = False
+                    continue
+                if unit and (unit[0] & 0x1F) in (7, 8):
+                    self.params[unit[0] & 0x1F] = unit
+        self.fresh = set()                              # parameter sets the door sent since its last picture packet
+        self.src_ssrc = None
+        self.old_ssrc = None                            # the stream the door just left, and until when
+        self.old_until = 0.0                            # its stragglers are dropped
+        self.ts_offset = 0
+        self.last_ts = None                             # the highest timestamp we sent
+        self.keyframe_ts = None                         # the door's timestamp of the keyframe being sent
+        self.inserted = 0
+        self.restarts = 0
         self.packets = 0
 
     @staticmethod
-    def _nal_type(payload):
+    def _units(payload):
+        """[(nal type, starts a NAL unit, the whole unit or None)] for one RTP payload."""
         if not payload:
-            return None
+            return []
         t = payload[0] & 0x1F
-        if t == 28 and len(payload) > 1:               # FU-A: the real type is in the second byte
-            return payload[1] & 0x1F, bool(payload[1] & 0x80)
-        if t == 24 and len(payload) > 3:               # STAP-A: look at the first aggregated unit
-            return payload[3] & 0x1F, True
-        return t, True
+        if t == 28:                                     # FU-A: the real type is in the second byte
+            return [(payload[1] & 0x1F, bool(payload[1] & 0x80), None)] if len(payload) > 1 else []
+        if t == 24:                                     # STAP-A: several whole units, each with a 16-bit length
+            out, i = [], 1
+            while i + 2 <= len(payload):
+                n = int.from_bytes(payload[i:i + 2], "big")
+                unit = payload[i + 2:i + 2 + n]
+                if n == 0 or len(unit) < n:
+                    break
+                out.append((unit[0] & 0x1F, True, unit))
+                i += 2 + n
+            return out
+        return [(t, True, payload)]
 
-    def _emit(self, marker, ts, ssrc, payload):
-        self.sock.sendto(rtp.pack(pt=PANEL_H264_PT, seq=self.seq, ts=ts, ssrc=ssrc,
-                                  payload=payload, marker=marker), self.group)
-        self.seq = (self.seq + 1) & 0xFFFF
+    def _emit(self, marker, seq, ts, payload):
+        # State first: a send that fails must not leave the next packet without a place to stand.
+        if ((seq + 1 - self.next_seq) & 0xFFFF) < 0x8000:
+            self.next_seq = (seq + 1) & 0xFFFF
+        if self.last_ts is None or ((ts - self.last_ts) & 0xFFFFFFFF) < 0x80000000:
+            self.last_ts = ts
         self.packets += 1
+        self.sock.sendto(rtp.pack(pt=PANEL_H264_PT, seq=seq, ts=ts, ssrc=self.ssrc,
+                                  payload=payload, marker=marker), self.group)
 
-    def push(self, data):
+    def push(self, data, now=None):
         pkt = rtp.unpack(data)
-        if pkt is None:
+        if pkt is None or not pkt["payload"]:
             return
-        info = self._nal_type(pkt["payload"])
-        if info:
-            nal, start = info
-            if nal in (7, 8):
-                self.saw_sps_inband = True
-            elif nal == 5 and start and self.sprop and not self.saw_sps_inband and not self.sent_sprop:
-                for unit in self.sprop:
-                    self._emit(False, pkt["ts"], pkt["ssrc"], unit)
-                self.sent_sprop = True
-        self._emit(pkt["marker"], pkt["ts"], pkt["ssrc"], pkt["payload"])
+        now = time.monotonic() if now is None else now
+        if pkt["ssrc"] == self.old_ssrc and now < self.old_until:
+            return
+        if pkt["ssrc"] != self.src_ssrc:                # a new stream from the door: carry our lines on
+            if self.src_ssrc is not None:
+                self.old_ssrc, self.old_until = self.src_ssrc, now + self.STRAGGLER_SECONDS
+                self.restarts += 1
+                self.ts_offset = (self.last_ts + self.RESTART_GAP - pkt["ts"]) & 0xFFFFFFFF
+                self.fresh.clear()
+                self.keyframe_ts = None
+            self.seq_offset = (self.next_seq - pkt["seq"]) & 0xFFFF
+            self.src_ssrc = pkt["ssrc"]
+        ts = (pkt["ts"] + self.ts_offset) & 0xFFFFFFFF
+        units = self._units(pkt["payload"])
+        for nal, _start, unit in units:
+            if nal in (7, 8) and unit:
+                self.params[nal] = bytes(unit)
+                self.fresh.add(nal)
+        if any(nal == 5 and start for nal, start, _unit in units) and pkt["ts"] != self.keyframe_ts:
+            self.keyframe_ts = pkt["ts"]                # once per keyframe, however many slices it has
+            for nal in (7, 8):
+                if nal in self.params and nal not in self.fresh:
+                    self._emit(False, (pkt["seq"] + self.seq_offset) & 0xFFFF, ts, self.params[nal])
+                    self.seq_offset = (self.seq_offset + 1) & 0xFFFF
+                    self.inserted += 1
+        if any(nal in (1, 5) for nal, _start, _unit in units):
+            self.fresh.clear()
+        self._emit(pkt["marker"], (pkt["seq"] + self.seq_offset) & 0xFFFF, ts, pkt["payload"])
 
 
 # -- calls -------------------------------------------------------------------
@@ -505,6 +556,10 @@ class DoorCall:
             leg.sock.sendto(data, leg.remote_audio)
 
     def _door_video(self, data, addr):
+        # Only the door's own picture: a stray packet on this port must not be taken for a new stream.
+        # A call from this box itself (a Protect camera through ffmpeg) sends from whichever local address.
+        if not self.addr[0].startswith("127.") and addr[0] not in (self.addr[0], (self.video or {}).get("address")):
+            return
         self.video_in += 1
         if self.video_out:
             self.video_out.push(data)
@@ -564,7 +619,9 @@ class DoorCall:
                 "video": bool(self.video), "answeredBy": self.answered.panel.name if self.answered else None,
                 "legs": [l.public() for l in self.legs],
                 "audioIn": self.audio_in, "videoIn": self.video_in,
-                "videoOut": self.video_out.packets if self.video_out else 0, "why": self.why}
+                "videoOut": self.video_out.packets if self.video_out else 0,
+                "videoParamsSent": self.video_out.inserted if self.video_out else 0,
+                "videoRestarts": self.video_out.restarts if self.video_out else 0, "why": self.why}
 
 
 # -- the bridge --------------------------------------------------------------

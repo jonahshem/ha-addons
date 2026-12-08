@@ -56,11 +56,21 @@ reader needs to start sending video ("if your SIP phone rings but doesn't
 display live video, enable early media"), and every panel gets its INVITE at
 the same moment, so the group is listening before the first keyframe.
 
-**Two rewrites on the video, and one insertion.** The payload type becomes
-103, the sequence numbers become the bridge's own, and if the door carries
-its SPS/PPS only in the SDP (`sprop-parameter-sets`) rather than in-band,
-they are sent ahead of the first keyframe. A decoder without parameter sets
-shows nothing, silently, forever.
+**The panels get one steady video stream, whatever the door does (0.12.4).**
+The payload type becomes 103. The sequence numbers, the SSRC and the timestamp
+line are the bridge's own, and SPS/PPS go in front of **every** keyframe:
+remembered from the door's own packets, or taken from `sprop-parameter-sets`
+until it sends any. A decoder without parameter sets shows nothing, silently,
+forever - on a panel that is a blue window with working audio.
+Measured on a MOBOTIX T24 (2026-12-08, capture of the multicast group): the
+station sends SPS/PPS once when its stream starts, about two seconds before
+the panels have answered and joined the group, then a blank placeholder
+picture until the call is answered. At the answer it starts a second stream
+(new SSRC, timestamps back at zero) with SPS/PPS once more, at the instant the
+panel is renegotiating, and after that a keyframe every five seconds with no
+parameter sets. Before 0.12.4 the bridge copied all of that through and every
+TSW-880R stayed blue. `/status` shows `videoParamsSent` and `videoRestarts`
+per call.
 
 **Whoever answers, answers.** The first panel to send `200 OK` wins; the
 others get `CANCEL`, exactly as the Crestron Home intercom behaves. A `200`
