@@ -168,7 +168,8 @@ class DoorCamera:
     def alive(self, now=None):
         """True while camera packets are arriving: the door's own SIP video is then not forwarded."""
         now = time.monotonic() if now is None else now
-        return self.last_packet is not None and now - self.last_packet < STALE_SECONDS
+        last = self.last_packet           # read once: stop() clears it from another thread
+        return last is not None and now - last < STALE_SECONDS
 
     def stop(self):
         self.last_packet = None           # not live any more, whatever is still on its way

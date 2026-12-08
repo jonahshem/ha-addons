@@ -285,9 +285,10 @@ def run_discovery(reason=""):
     if not DISCOVER_LOCK.acquire(blocking=False):
         return {"error": "discovery already running"}
     try:
-        report = discover.run(CFG, BRIDGE.address, log=LOG, apply=apply_options)
-        LAST_DISCOVERY["at"] = time.time()
-        LAST_DISCOVERY["report"] = report
+        report = discover.run(CFG, BRIDGE.address, log=LOG, apply=apply_options, busy=BRIDGE.call_active)
+        if not report.get("deferred"):    # a pass put off for a call found nothing: keep the last real one
+            LAST_DISCOVERY["at"] = time.time()
+            LAST_DISCOVERY["report"] = report
         return report
     except Exception as e:
         LOG(f"discover: {e!r}")

@@ -9,6 +9,7 @@ import api
 import bridge
 
 DISCOVER_EVERY = 6 * 3600
+DISCOVER_RETRY = 180            # a pass put off because a door was ringing is tried again this soon
 
 
 def log(msg):
@@ -30,11 +31,17 @@ def discovery_loop():
     # house whose options are empty should ring without anybody typing an IP.
     time.sleep(5)
     while True:
-        try:
-            api.run_discovery(reason="scheduled")
-        except Exception as e:
-            log(f"discover: {e!r}")
-        time.sleep(DISCOVER_EVERY)
+        time.sleep(discovery_pass())
+
+
+def discovery_pass():
+    """One scheduled pass. Returns how long to wait before the next."""
+    try:
+        report = api.run_discovery(reason="scheduled")
+    except Exception as e:
+        log(f"discover: {e!r}")
+        return DISCOVER_EVERY
+    return DISCOVER_RETRY if isinstance(report, dict) and report.get("deferred") else DISCOVER_EVERY
 
 
 if __name__ == "__main__":

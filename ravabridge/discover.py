@@ -366,17 +366,42 @@ def load_local(cfg, path=LOCAL_STATE):
     return cfg
 
 
-def run(cfg, bind_ip, log=None, apply=None):
-    """One discovery pass. Returns a report; `apply(options)` is called with the merged options."""
+CALL_IN_PROGRESS = "a call is in progress"
+
+
+def _put_off(report, log, when):
+    report["error"] = CALL_IN_PROGRESS
+    report["deferred"] = True
+    _log(log, f"put off ({when}): {CALL_IN_PROGRESS}")
+    return report
+
+
+def run(cfg, bind_ip, log=None, apply=None, busy=None):
+    """One discovery pass. Returns a report; `apply(options)` is called with the merged options.
+
+    `busy()` says whether a door is ringing or being talked to. Discovery sends a SIP
+    OPTIONS to every panel and then opens a console session on each one, and a panel that
+    is busy with that while it rings was seen to show no picture (2026-12-08). So a pass
+    does not start during a call, and one that is under way opens no further console once
+    a call starts: it stops with `deferred` set and changes nothing, since half a set of
+    answers would add panels without their extension or groups. The caller tries again later.
+    """
+    busy = busy or (lambda: False)
     report = {"panels": [], "doors": [], "changed": [], "readerSetup": None, "error": None}
+    if busy():
+        return _put_off(report, log, "not started")
     pin = str(cfg.get("panel_password") or DEFAULT_PIN)
     panels = scan_panels(bind_ip, cfg.get("subnet") or None, log=log)
     details = {}
     for p in panels:
+        if busy():
+            return _put_off(report, log, f"stopped after {len(details)} of {len(panels)} panel(s)")
         d = panel_details(p["host"], cfg.get("panel_user") or "admin", pin, log=log)
         if d:
             details[p["host"]] = d
         report["panels"].append({**p, **(d or {})})
+    if busy():                          # the bell rang during the last console, or the scan found nothing
+        return _put_off(report, log, "stopped after the panels")
     acc = cfg.get("access") or {}
     doors = []
     if acc.get("host") and acc.get("token"):
@@ -397,6 +422,8 @@ def run(cfg, bind_ip, log=None, apply=None):
     except Exception as e:
         options, token = None, None
         report["error"] = f"supervisor: {e!r}"
+    if busy():                          # saving re-applies the options to the running bridge: not mid-call
+        return _put_off(report, log, "found, not saved")
     live = options if options is not None else json.loads(json.dumps(cfg))
     report["changed"] = merge(live, panels, details, doors, str(cfg.get("door_password") or pin))
     if report["changed"]:

@@ -565,17 +565,20 @@ class DoorCall:
                     self.camera = camera
 
     def close_media(self):
+        # The way out to the panels goes first: a packet already on the relay thread must find
+        # it gone, not find the camera stopped and take that for "forward the door's video".
+        mcast, self.mcast_sock = self.mcast_sock, None
         if self.camera:
             self.camera.stop()
         for s in (self.audio_sock, self.video_sock):
             if s:
                 self.bridge.relay.remove(s)   # unregistered and closed on the relay thread
-        if self.mcast_sock:
+        if mcast:
             try:
-                self.mcast_sock.close()
+                mcast.close()
             except OSError:
                 pass
-        self.audio_sock = self.video_sock = self.mcast_sock = None
+        self.audio_sock = self.video_sock = None
 
     def _door_audio(self, data, addr):
         self.audio_in += 1
@@ -591,13 +594,18 @@ class DoorCall:
         # A call from this box itself (a Protect camera through ffmpeg) sends from whichever local address.
         if not self.addr[0].startswith("127.") and addr[0] not in (self.addr[0], (self.video or {}).get("address")):
             return
+        if not self.mcast_sock:
+            return                            # the call is over; this packet was already on its way
         self.video_in += 1
         if self.camera and self.camera.alive():
             if self.video_out:
                 self.video_out.learn(data)    # its SPS/PPS, for the day the camera stops
             return                            # the camera carries the picture; see doorcam
         if self.video_out:
-            self.video_out.push(data)
+            try:
+                self.video_out.push(data)
+            except OSError:
+                pass                          # the socket closed under a packet already in hand
 
     def _camera_video(self, data, addr):
         """True if the packet went to the panels: only then does the camera count as carrying the picture."""
@@ -768,6 +776,10 @@ class Bridge:
                         self._tick()
                 except Exception as e:
                     self.log(f"tick: {e!r}")
+
+    def call_active(self):
+        """True while any door is ringing or being talked to. Safe from any thread."""
+        return any(c.state != "done" for c in list(self.calls.values()))
 
     def _tick(self):
         self.registrar.reap()

@@ -90,6 +90,14 @@ message). Unset, nothing changes. The door must still offer video in its
 call: the option replaces the picture, it does not add one to an audio-only
 door.
 
+**Discovery keeps away from a ringing door (0.12.6).** A discovery pass sends
+SIP OPTIONS to every panel and opens a console session on each. One that ran
+across the first seconds of a ring left the panels ringing with no picture
+(2026-12-08; likely cause, seen once). So a pass does not start while a call
+is active - a timed one is tried again three minutes later, a requested one
+answers "a call is in progress" - and one already under way opens no further
+console once a call starts and changes nothing.
+
 **Whoever answers, answers.** The first panel to send `200 OK` wins; the
 others get `CANCEL`, exactly as the Crestron Home intercom behaves. A `200`
 that races a `CANCEL` is ACKed and then hung up with `BYE`, so nothing is
