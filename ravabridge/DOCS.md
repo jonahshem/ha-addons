@@ -72,6 +72,24 @@ parameter sets. Before 0.12.4 the bridge copied all of that through and every
 TSW-880R stayed blue. `/status` shows `videoParamsSent` and `videoRestarts`
 per call.
 
+**A station that shows nothing until it is answered: `camera_url` (0.12.5).**
+A MOBOTIX T24 sends a blank placeholder picture while the panels ring. Give
+the door a `camera_url` - the station's own live stream, http MJPEG
+(`http://<ip>/control/faststream.jpg?stream=full&fps=10` on a MOBOTIX, no
+login needed when the station allows anonymous live view) or `rtsp://` - and
+the bridge pulls it with ffmpeg for the length of the call, makes it H.264
+Constrained Baseline 3.1 at 480 lines and 10 fps with a keyframe every second,
+and sends that to the panels in place of the door's SIP video: same group,
+port and payload type, one stream. The camera carries the whole call, so
+there is no seam at the answer, and it is the better picture (the T24's SIP
+video is CIF at about 6 fps). If the camera stops for three seconds the
+door's own SIP video is forwarded again. A user or password in the URL is
+never logged or shown; `/status` shows the URL without them and, per call,
+`camera` (packets, seconds to the first one, live or not, ffmpeg's last
+message). Unset, nothing changes. The door must still offer video in its
+call: the option replaces the picture, it does not add one to an audio-only
+door.
+
 **Whoever answers, answers.** The first panel to send `200 OK` wins; the
 others get `CANCEL`, exactly as the Crestron Home intercom behaves. A `200`
 that races a `CANCEL` is ACKed and then hung up with `BYE`, so nothing is

@@ -16,5 +16,6 @@ COPY protectdoor.py /protectdoor.py
 COPY crpc.py /crpc.py
 COPY sip.py /sip.py
 COPY rtp.py /rtp.py
+COPY doorcam.py /doorcam.py
 RUN chmod a+x /run.sh
 CMD ["/run.sh"]

@@ -35,6 +35,7 @@ import threading
 import time
 from collections import deque
 
+import doorcam
 import rtp
 import sip
 
@@ -142,11 +143,13 @@ class Door:
         self.host = str(cfg.get("host") or "").strip()     # optional: also accept calls from this IP unregistered
         self.ring = [str(r).strip().lower() for r in (cfg.get("ring") or ["all"]) if str(r).strip()]
         self.door_id = str(cfg.get("door_id") or "").strip()      # UniFi Access door, for /unlock
+        self.camera_url = str(cfg.get("camera_url") or "").strip()  # the station's own camera, shown while ringing
         self.audio_only = False
 
     def public(self):
         return {"name": self.name, "user": self.user, "host": self.host or None, "ring": self.ring,
-                "doorId": self.door_id or None}
+                "doorId": self.door_id or None,
+                "camera": doorcam.describe(self.camera_url) if self.camera_url else None}
 
 
 # -- registrar ---------------------------------------------------------------
@@ -347,7 +350,7 @@ class VideoOut:
         self.next_seq = secrets.randbits(16)            # one past the highest sequence number sent
         self.seq_offset = 0                             # the door's sequence number + this = ours
         self.ssrc = secrets.randbits(32)
-        self.params = {}                                # 7: SPS, 8: PPS - the latest of each
+        self.sprop = {}                                 # 7: SPS, 8: PPS from the SDP: where every source starts
         for b64 in (sprop or "").split(","):
             b64 = b64.strip()
             if b64:
@@ -356,7 +359,9 @@ class VideoOut:
                 except Exception:
                     continue
                 if unit and (unit[0] & 0x1F) in (7, 8):
-                    self.params[unit[0] & 0x1F] = unit
+                    self.sprop[unit[0] & 0x1F] = unit
+        self.by_source = {}                             # SSRC -> its own latest SPS/PPS: never another source's
+        self.params = {}                                # the current source's
         self.fresh = set()                              # parameter sets the door sent since its last picture packet
         self.src_ssrc = None
         self.old_ssrc = None                            # the stream the door just left, and until when
@@ -398,13 +403,30 @@ class VideoOut:
         self.sock.sendto(rtp.pack(pt=PANEL_H264_PT, seq=seq, ts=ts, ssrc=self.ssrc,
                                   payload=payload, marker=marker), self.group)
 
-    def push(self, data, now=None):
+    def _params_of(self, ssrc):
+        if ssrc not in self.by_source:
+            if len(self.by_source) >= 8:                # a call has two or three sources; never grow without end
+                self.by_source.pop(next(iter(self.by_source)))
+            self.by_source[ssrc] = dict(self.sprop)
+        return self.by_source[ssrc]
+
+    def learn(self, data):
+        """Remember a source's SPS/PPS from a packet that is not being forwarded, for when it is."""
         pkt = rtp.unpack(data)
         if pkt is None or not pkt["payload"]:
             return
+        for nal, _start, unit in self._units(pkt["payload"]):
+            if nal in (7, 8) and unit:
+                self._params_of(pkt["ssrc"])[nal] = bytes(unit)
+
+    def push(self, data, now=None):
+        """Forward one packet. False if it was not sent (not RTP, or a straggler of a stream the door left)."""
+        pkt = rtp.unpack(data)
+        if pkt is None or not pkt["payload"]:
+            return False
         now = time.monotonic() if now is None else now
         if pkt["ssrc"] == self.old_ssrc and now < self.old_until:
-            return
+            return False
         if pkt["ssrc"] != self.src_ssrc:                # a new stream from the door: carry our lines on
             if self.src_ssrc is not None:
                 self.old_ssrc, self.old_until = self.src_ssrc, now + self.STRAGGLER_SECONDS
@@ -414,6 +436,7 @@ class VideoOut:
                 self.keyframe_ts = None
             self.seq_offset = (self.next_seq - pkt["seq"]) & 0xFFFF
             self.src_ssrc = pkt["ssrc"]
+            self.params = self._params_of(pkt["ssrc"])
         ts = (pkt["ts"] + self.ts_offset) & 0xFFFFFFFF
         units = self._units(pkt["payload"])
         for nal, _start, unit in units:
@@ -430,6 +453,7 @@ class VideoOut:
         if any(nal in (1, 5) for nal, _start, _unit in units):
             self.fresh.clear()
         self._emit(pkt["marker"], (pkt["seq"] + self.seq_offset) & 0xFFFF, ts, pkt["payload"])
+        return True
 
 
 # -- calls -------------------------------------------------------------------
@@ -503,6 +527,7 @@ class DoorCall:
         self.video_sock = None
         self.mcast_sock = None
         self.video_out = None
+        self.camera = None                    # doorcam.DoorCamera while `camera_url` carries the picture
         self.audio_port = None
         self.video_port = None
         self.our_cseq = 1
@@ -534,8 +559,14 @@ class DoorCall:
                     sprop = v.strip()
             self.video_out = VideoOut(self.mcast_sock, (b.mcast, b.mcast_port), sprop)
             b.relay.add(self.video_sock, self._door_video)
+            if self.door.camera_url:
+                camera = doorcam.DoorCamera(self.door.camera_url, log=b.log)
+                if camera.start(b.relay, self._camera_video):      # never raises; False leaves the door's own video
+                    self.camera = camera
 
     def close_media(self):
+        if self.camera:
+            self.camera.stop()
         for s in (self.audio_sock, self.video_sock):
             if s:
                 self.bridge.relay.remove(s)   # unregistered and closed on the relay thread
@@ -561,8 +592,21 @@ class DoorCall:
         if not self.addr[0].startswith("127.") and addr[0] not in (self.addr[0], (self.video or {}).get("address")):
             return
         self.video_in += 1
+        if self.camera and self.camera.alive():
+            if self.video_out:
+                self.video_out.learn(data)    # its SPS/PPS, for the day the camera stops
+            return                            # the camera carries the picture; see doorcam
         if self.video_out:
             self.video_out.push(data)
+
+    def _camera_video(self, data, addr):
+        """True if the packet went to the panels: only then does the camera count as carrying the picture."""
+        if not (self.video_out and self.mcast_sock):
+            return False                      # the call is over; this packet was already on its way
+        try:
+            return self.video_out.push(data)
+        except OSError:
+            return False
 
     def leg_audio(self, leg):
         def handler(data, addr):
@@ -605,6 +649,8 @@ class DoorCall:
         return ("\r\n".join(lines) + "\r\n").encode("ascii")
 
     def video_fmtp(self):
+        if self.door.camera_url and doorcam.valid(self.door.camera_url):
+            return doorcam.FMTP               # what the camera's transcode is, whatever the door's SIP video says
         """The door's own profile and parameter sets, passed through to the panels;
         Baseline 3.0 if the door said nothing. The G3 Reader Pro sends 42801e."""
         src = (self.video or {}).get("fmtp") or ""
@@ -621,7 +667,8 @@ class DoorCall:
                 "audioIn": self.audio_in, "videoIn": self.video_in,
                 "videoOut": self.video_out.packets if self.video_out else 0,
                 "videoParamsSent": self.video_out.inserted if self.video_out else 0,
-                "videoRestarts": self.video_out.restarts if self.video_out else 0, "why": self.why}
+                "videoRestarts": self.video_out.restarts if self.video_out else 0,
+                "camera": self.camera.public() if self.camera else None, "why": self.why}
 
 
 # -- the bridge --------------------------------------------------------------
