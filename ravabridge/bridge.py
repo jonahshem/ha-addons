@@ -372,6 +372,15 @@ class VideoOut:
         self.inserted = 0
         self.restarts = 0
         self.packets = 0
+        # What the door sent, for the line at the end of the call: a picture that is dark, blank or
+        # late is a keyframe that came late, seldom or with a hole in it, and the counts alone hid that.
+        self.t_first = None                             # when the door's first packet came
+        self.t_key = None                               # when its latest keyframe started
+        self.first_key = None                           # seconds from the first packet to the first keyframe
+        self.max_key_gap = 0.0                          # the longest wait between two keyframes
+        self.keyframes = 0
+        self.lost = 0                                   # sequence numbers the door's stream skipped
+        self.src_next = None                            # the door's next sequence number, per stream
 
     @staticmethod
     def _units(payload):
@@ -403,6 +412,16 @@ class VideoOut:
         self.sock.sendto(rtp.pack(pt=PANEL_H264_PT, seq=seq, ts=ts, ssrc=self.ssrc,
                                   payload=payload, marker=marker), self.group)
 
+    def summary(self, now=None):
+        """The door's stream in a few words, for the log line at the end of a call."""
+        if self.t_first is None:
+            return "no picture packets"
+        now = time.monotonic() if now is None else now
+        if not self.keyframes:
+            return f"no keyframe in {now - self.t_first:.1f}s, {self.lost} lost"
+        return (f"{self.keyframes} keyframe(s), first after {self.first_key:.1f}s, longest wait "
+                f"{max(self.max_key_gap, now - self.t_key):.1f}s, {self.lost} lost, {self.restarts} restart(s)")
+
     def _params_of(self, ssrc):
         if ssrc not in self.by_source:
             if len(self.by_source) >= 8:                # a call has two or three sources; never grow without end
@@ -427,7 +446,10 @@ class VideoOut:
         now = time.monotonic() if now is None else now
         if pkt["ssrc"] == self.old_ssrc and now < self.old_until:
             return False
+        if self.t_first is None:
+            self.t_first = now
         if pkt["ssrc"] != self.src_ssrc:                # a new stream from the door: carry our lines on
+            self.src_next = None
             if self.src_ssrc is not None:
                 self.old_ssrc, self.old_until = self.src_ssrc, now + self.STRAGGLER_SECONDS
                 self.restarts += 1
@@ -443,8 +465,20 @@ class VideoOut:
             if nal in (7, 8) and unit:
                 self.params[nal] = bytes(unit)
                 self.fresh.add(nal)
+        if self.src_next is not None:
+            skipped = (pkt["seq"] - self.src_next) & 0xFFFF
+            if 0 < skipped < 0x8000:
+                self.lost += skipped
+        if self.src_next is None or ((pkt["seq"] + 1 - self.src_next) & 0xFFFF) < 0x8000:
+            self.src_next = (pkt["seq"] + 1) & 0xFFFF
         if any(nal == 5 and start for nal, start, _unit in units) and pkt["ts"] != self.keyframe_ts:
             self.keyframe_ts = pkt["ts"]                # once per keyframe, however many slices it has
+            self.keyframes += 1
+            if self.first_key is None:
+                self.first_key = now - self.t_first
+            else:
+                self.max_key_gap = max(self.max_key_gap, now - self.t_key)
+            self.t_key = now
             for nal in (7, 8):
                 if nal in self.params and nal not in self.fresh:
                     self._emit(False, (pkt["seq"] + self.seq_offset) & 0xFFFF, ts, self.params[nal])
@@ -676,6 +710,7 @@ class DoorCall:
                 "videoOut": self.video_out.packets if self.video_out else 0,
                 "videoParamsSent": self.video_out.inserted if self.video_out else 0,
                 "videoRestarts": self.video_out.restarts if self.video_out else 0,
+                "videoSummary": self.video_out.summary() if self.video_out else None,
                 "camera": self.camera.public() if self.camera else None, "why": self.why}
 
 
@@ -1219,7 +1254,7 @@ class Bridge:
         if not call.answered_at:
             call.answered_at = time.time()
         self.note(f"{call.door.name}: over - {why}"
-                  + (f" ({call.video_in} video packets in, {call.video_out.packets} out)" if call.video_out else ""))
+                  + (f" ({call.video_in} video packets in, {call.video_out.packets} out; {call.video_out.summary()})" if call.video_out else ""))
 
     # -- API surface --
     def hangup_all(self, why="hung up from the API"):

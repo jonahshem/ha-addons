@@ -98,6 +98,16 @@ is active - a timed one is tried again three minutes later, a requested one
 answers "a call is in progress" - and one already under way opens no further
 console once a call starts and changes nothing.
 
+**What the door's stream was like, at the end of each call (0.12.8).** The
+closing log line of a call now carries, after the packet counts, how many
+keyframes the door sent, how long the first one took, the longest wait between
+two, how many of the door's packets never arrived, and how often its stream
+restarted: `(948 video packets in, 948 out; 3 keyframe(s), first after 0.1s,
+longest wait 4.0s, 0 lost, 1 restart(s))`. A panel shows nothing until a
+keyframe reaches it and a dark or smeared picture when it starts from one with
+a hole in it, so these figures say which of the two a bad picture was.
+`/status` shows the same per call as `videoSummary`.
+
 **The bridge joins its own video group (0.12.7).** A switch that snoops IGMP
 sends a group that nobody on it has joined only towards the querier. The
 panels join on their own switch; with the Home Assistant box on a different
