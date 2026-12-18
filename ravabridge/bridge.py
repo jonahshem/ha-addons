@@ -742,8 +742,32 @@ class Bridge:
         threading.Thread(target=self._loop, daemon=True, name="sip").start()
         if self.talk:
             self.talk.start()
+        self._join_video_group()
         self.note(f"listening on {self.address}:{self.port}; {len(self.panels)} panel(s), "
                   f"{len(self.doors)} door(s), video multicast {self.mcast}:{self.mcast_port} ttl {self.mcast_ttl}")
+
+    def _join_video_group(self):
+        """Be a member of the group we send the picture to, for as long as we run.
+
+        A switch that snoops IGMP forwards a group nobody on it has joined only
+        towards the querier. The panels join on their own switch; when this box
+        sits on another one, the picture left here and never crossed (1950 E4th,
+        2026-12-18: rings, audio, no picture). Our own membership makes the group
+        a known one on our switch, and from there it follows the usual path.
+        Nothing is read from this socket: it is not bound to the video port."""
+        self.mcast_member = None
+        self.mcast_joined = False
+        if self.address.startswith("127."):
+            self.log(f"video group {self.mcast}: not joined, the bridge is on {self.address}")
+            return
+        try:
+            m = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            m.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                         socket.inet_aton(self.mcast) + socket.inet_aton(self.address))
+            self.mcast_member = m                 # kept open: closing it leaves the group
+            self.mcast_joined = True
+        except (OSError, ValueError) as e:
+            self.log(f"video group {self.mcast}: could not join on {self.address}: {e}")
 
     def note(self, text):
         self.events.append({"t": time.time(), "text": text})
@@ -1220,7 +1244,8 @@ class Bridge:
                 "doors": [d.public() for d in self.doors.values()],
                 "registered": self.registrar.public(),
                 "calls": [c.public() for c in self.calls.values()],
-                "multicast": {"group": self.mcast, "port": self.mcast_port, "ttl": self.mcast_ttl},
+                "multicast": {"group": self.mcast, "port": self.mcast_port, "ttl": self.mcast_ttl,
+                              "joined": getattr(self, "mcast_joined", False)},
                 "talk": self.talk.public() if self.talk else None,
                 "relay": dict(self.relay.stats),
                 "events": [{"t": e["t"], "text": e["text"]} for e in list(self.events)[-30:]],

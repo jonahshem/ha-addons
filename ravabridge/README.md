@@ -98,6 +98,15 @@ is active - a timed one is tried again three minutes later, a requested one
 answers "a call is in progress" - and one already under way opens no further
 console once a call starts and changes nothing.
 
+**The bridge joins its own video group (0.12.7).** A switch that snoops IGMP
+sends a group that nobody on it has joined only towards the querier. The
+panels join on their own switch; with the Home Assistant box on a different
+one, the picture left the box and never reached them: every panel rang, the
+audio worked, and the window stayed empty (1950 E4th, 2026-12-18, measured on
+the switch ports). The bridge is now a member of the group it sends to for as
+long as it runs, which makes the group a known one on its own switch.
+`/status` shows it as `multicast.joined`.
+
 **Whoever answers, answers.** The first panel to send `200 OK` wins; the
 others get `CANCEL`, exactly as the Crestron Home intercom behaves. A `200`
 that races a `CANCEL` is ACKed and then hung up with `BYE`, so nothing is
