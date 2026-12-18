@@ -229,6 +229,31 @@ only if the zone is still on `Aes67` (and never *to* `Aes67`), a volume only
 if the zone is still at the level the page wrote. A room somebody has touched
 since is theirs.
 
+## 0.15.8 — a runaway feeder is held to real time, and recovered
+
+At a client house the amplifiers restarted (one is the PTP grandmaster), the
+PTP clock jumped, the sink treated every buffer as late and stopped pacing the
+feeder, and the stream free-ran at about 80,000 packets/s (~230 Mbps of
+multicast) for at least half an hour, which knocked an amplifier's web server
+over. Nothing noticed.
+
+- `pacing.RateGuard`: the feeder never pushes faster than 1,000 buffers/s by
+  `time.monotonic()`, plus the 250 ms the appsrc queue already holds (and 50 ms
+  of in-flight tolerance). In normal operation it never sleeps; the sink still
+  does the fine pacing.
+- If the guard has had to hold the feeder back 3 s of the last 5 s, or the PTP
+  grandmaster id changes (seen twice running), one loud `[sender] CLOCK JUMP
+  RECOVERY` line is logged, the announcement is withdrawn and the process
+  re-executes itself so the stream re-syncs to the clock that is there now. Not
+  judged in the first 30 s after start. Back-off between recoveries: 15 s,
+  doubling to 5 min, forgotten after 30 quiet minutes (state in
+  `/data/nax_rate_guard.json`). The stream is down during the back-off.
+- `/health` has `rate_guard`: `rate_pps` (healthy = 1000), `held_s_window`,
+  `held_total_s`, `runaway`, `clock_jump_recoveries`. A monitor should raise on
+  `rate_pps` above 1100 or `runaway`.
+- Tests: `NaxAes67Sender/tests/test_pacing.py` (pure Python). Not yet run on a
+  real amplifier set: the recovery path (re-exec, back-off) is untested on hardware.
+
 ## 0.15.7 — per doorbell: its own announcement, or the amplifier's chime over the music
 
 A DM-NAX plays its own built-in door chime **over** whatever a zone is

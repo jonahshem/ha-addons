@@ -652,6 +652,11 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "streaming": True,
                 "playing": sender.is_playing(),
+                # 0.15.8: packets/s actually pushed over the last few seconds
+                # (a healthy stream reads 1000), seconds the rate guard held
+                # the feeder back, and clock-jump recoveries so far. A monitor
+                # should raise on rate_pps > 1100 or runaway true.
+                "rate_guard": sender.status(),
                 "session": SESSION,
                 "multicast": MCAST,
                 # Surfaced so the padding can be tuned by ear without guessing

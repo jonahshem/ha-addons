@@ -11,6 +11,7 @@ COPY run.sh /run.sh
 COPY main.py /main.py
 COPY sender.py /sender.py
 COPY sap.py /sap.py
+COPY pacing.py /pacing.py
 COPY naxctl.py /naxctl.py
 COPY discover.py /discover.py
 COPY zonelist.py /zonelist.py

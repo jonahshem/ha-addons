@@ -22,14 +22,17 @@ import queue
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 
 import gi
 gi.require_version("Gst", "1.0")
 gi.require_version("GstNet", "1.0")
 from gi.repository import Gst, GstNet, GLib      # noqa: E402
 
+import pacing                                     # noqa: E402
 import sap                                        # noqa: E402
 
 Gst.init(None)
@@ -53,6 +56,12 @@ FRAME_BYTES = (RATE // 1000) * CH * WIDTH
 SILENCE = b"\x00" * FRAME_BYTES
 
 _pending = queue.Queue()
+
+# 0.15.8: the feeder may never outrun real time, whatever the PTP clock does.
+# See pacing.py. One guard for the process; `status()` reports it to /health.
+_guard = pacing.RateGuard()
+_recovery = pacing.Recovery()
+QUIET_AFTER_PLAY_S = 15.0          # after an announcement ends: time for the rooms to be restored
 _playing = threading.Event()
 
 
@@ -199,6 +208,10 @@ def _push(appsrc, data):
     drift is one the NAX will accept, play, and slowly turn into clicking.
     """
     global _pts
+    # The hard wall-clock limit (0.15.8). Normally returns at once - the sink
+    # still does the fine pacing - and only sleeps when the pipeline clock has
+    # jumped and the sink has stopped holding the feeder back.
+    _guard.acquire()
     buf = Gst.Buffer.new_wrapped(data)
     buf.pts = _pts
     buf.duration = Gst.MSECOND
@@ -210,7 +223,75 @@ def _push(appsrc, data):
         print("[sender] appsrc refused a buffer", flush=True)
 
 
+def status():
+    """For /health: the measured send rate and how often a clock jump was recovered."""
+    st = _guard.stats()
+    st["clock_jump_recoveries"] = _recovery.count()
+    st["held_total_s"] = round(_guard.total_held_s, 3)
+    st["runaway"] = _guard.persistently_held()
+    return st
+
+
+def _recover(reason):
+    """Restart cleanly so the stream re-syncs to the clock that is there now.
+
+    The process re-executes itself (run.sh already `exec`s it, so this is the
+    same thing as the Supervisor restarting it, without depending on the
+    Supervisor noticing). The announcement is withdrawn first, as on a stop,
+    and the next start waits out the back-off in `pacing.Recovery`.
+    """
+    n = _recovery.record()
+    print(f"[sender] CLOCK JUMP RECOVERY #{n}: {reason} - restarting the stream "
+          f"(next start waits for the back-off, rate now {_guard.stats()})", flush=True)
+    try:
+        sap.stop_all(log=lambda m: print(m, flush=True))
+    except Exception as e:
+        print(f"[sender] withdrawing the announcement failed ({e!r})", flush=True)
+    try:
+        os.execv(sys.executable, [sys.executable, "-u"] + sys.argv)
+    except Exception as e:
+        print(f"[sender] re-exec failed ({e!r}); exiting for the Supervisor", flush=True)
+        os._exit(3)
+
+
+def _watchdog(clock):
+    """Notice a runaway feeder or a new grandmaster, and recover (rate-limited)."""
+    started = time.monotonic()
+    quiet_since = started
+    gm = pacing.GmWatch()
+    while True:
+        time.sleep(2.0)
+        try:
+            gid = int(clock.get_property("grandmaster-clock-id") or 0)
+        except Exception:
+            gid = 0
+        if time.monotonic() - started < pacing.GRACE_S:
+            gm.settle(gid)                 # still settling: whatever is elected now is the baseline
+            continue
+        changed = gm.update(gid)
+        # Never in the middle of an announcement, nor in the seconds after one while the rooms
+        # are being put back: the guard already holds the rate, so waiting costs nothing, and a
+        # restart here would leave rooms on the announcement input until the next start.
+        if _playing.is_set():
+            quiet_since = None
+            continue
+        if quiet_since is None:
+            quiet_since = time.monotonic()
+        if time.monotonic() - quiet_since < QUIET_AFTER_PLAY_S:
+            continue
+        if _guard.persistently_held():
+            _recover(f"feeder held back {_guard.stats()['held_s_window']}s of the last "
+                     f"{pacing.WINDOW_S:.0f}s - the pipeline clock stopped pacing it")
+        elif changed:
+            _recover(f"PTP grandmaster changed from {gm.base:#018x} to {gid:#018x}")
+
+
 def build():
+    wait = _recovery.delay_at_start()
+    if wait > 0:
+        print(f"[sender] backing off {wait:.0f}s after a clock-jump recovery before "
+              f"starting the stream again", flush=True)
+        time.sleep(wait)
     src = local_ip(MCAST)
     iface = resolve_iface(src)
     print(f"[sender] src={src} iface={iface or '(auto)'} mcast={MCAST}:{PORT} "
@@ -283,6 +364,7 @@ def build():
     appsrc = pipe.get_by_name("feed")
     pipe.set_state(Gst.State.PLAYING)
     threading.Thread(target=_feed, args=(appsrc,), daemon=True).start()
+    threading.Thread(target=_watchdog, args=(clock,), daemon=True, name="rate-watchdog").start()
     print("[sender] PLAYING (silence)", flush=True)
     return pipe
 
